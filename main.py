@@ -1,110 +1,174 @@
-"""web_search 工具：多搜索后端并行融合（ddgs + bing），自动去重、超时控制、降级。"""
+import os
+import json
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import requests
-from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+from openai import OpenAI
+from textual.app import App, ComposeResult
+from textual.widgets import Input, Static, Label
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+load_dotenv()  # 自动读取 .env 文件
 
-BACKEND_TIMEOUT = 10   # 单个后端超时（秒）
-MAX_WAIT = 12          # 等待所有后端的总上限（秒）
+# ===================== 密钥从环境变量读取 =====================
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+BASE_URL = os.getenv("BASE_URL", "https://api.deepseek.com")
+MODEL_NAME = os.getenv("MODEL_NAME", "deepseek-chat")
+# ===============================================================
 
-def _clean(text):
-    """压缩连续空白，去掉首尾空格。"""
-    return " ".join((text or "").split())
+llm_client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=BASE_URL)
 
-def _search_ddgs(query, max_results):
-    """后端一：ddgs 库（原 duckduckgo_search）。"""
-    from ddgs import DDGS
-    items = []
-    with DDGS(timeout=BACKEND_TIMEOUT) as ddgs:
-        for row in ddgs.text(query, max_results=max_results):
-            items.append((_clean(row["title"]), row["href"], _clean(row["body"])))
-    return items
+tool_list = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "联网搜索实时信息",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键词"}
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "抓取指定URL网页的正文内容",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要读取的网页链接"}
+                },
+                "required": ["url"],
+            },
+        },
+    },
+]
 
-def _search_bing(query, max_results):
-    """后端二：解析 Bing 搜索结果页（国内网络可用）。"""
-    resp = requests.get(
-        "https://www.bing.com/search",
-        params={"q": query, "count": max_results},
-        headers=HEADERS,
-        timeout=BACKEND_TIMEOUT,
-    )
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-    items = []
-    for node in soup.select("li.b_algo")[:max_results]:
-        link = node.select_one("h2 a")
-        snippet = node.select_one(".b_caption p, p")
-        if not link:
-            continue
-        items.append((
-            _clean(link.get_text()),
-            link.get("href", ""),
-            _clean(snippet.get_text()) if snippet else "",
-        ))
-    return items
+# ---------- 工具封装：优先用 tools/ 里的真实实现，失败自动降级为模拟 ----------
 
-# ---------- 后端注册表：新增后端只需写一个函数并在这里注册 ----------
-BACKENDS = {
-    "ddgs": _search_ddgs,
-    "bing": _search_bing,
-    # "tavily": _search_tavily,   # 以后接 Tavily/Bing API 在这里加一行
-}
+def _mock_search(query: str):
+    return {
+        "query": query,
+        "results": [
+            {"title": "参考资料1", "content": "模拟搜索内容，用于实验演示。"}
+        ],
+    }
 
-def _merge(results_by_backend, max_results):
-    """融合多个后端结果：按 URL 去重，轮询交织排序保证来源多样性。"""
-    seen = set()
-    merged = []
-    lists = [(b, items) for b, items in results_by_backend.items() if items]
-    for depth in range(max_results):
-        for b, items in lists:
-            if depth < len(items):
-                title, url, snippet = items[depth]
-                key = url or title
-                if key not in seen:
-                    seen.add(key)
-                    merged.append((title, url, snippet, b))
-                if len(merged) >= max_results:
-                    return merged
-    return merged
 
-def web_search(query: str, max_results: int = 5) -> str:
-    """并行调用所有后端，融合去重后返回 标题/链接/摘要 文本。"""
+def web_search(query: str):
     start = time.time()
-    results, errors = {}, {}
+    try:
+        from tools.web_search import web_search as real_search
+        res = real_search(query)
+        if isinstance(res, list):
+            res = {"query": query, "results": res}
+        elif isinstance(res, str):
+            res = {"query": query, "results": [{"content": res}]}
+    except Exception as e:
+        res = _mock_search(query)
+        res["fallback"] = f"真实搜索不可用({e})，已降级为模拟数据"
+    ms = round((time.time() - start) * 1000)
+    return res, ms
 
-    # 关键改进：所有后端并行执行，总耗时 ≈ 最慢的那个，而不是相加
-    with ThreadPoolExecutor(max_workers=len(BACKENDS)) as pool:
-        futures = {pool.submit(fn, query, max_results): name
-                   for name, fn in BACKENDS.items()}
-        try:
-            for fut in as_completed(futures, timeout=MAX_WAIT):
-                name = futures[fut]
-                try:
-                    results[name] = fut.result()
-                except Exception as exc:
-                    errors[name] = str(exc)
-        except Exception:
-            pass  # 总超时：用已返回的部分结果
-        for fut in futures:
-            fut.cancel()
 
-    merged = _merge(results, max_results)
-    cost = round((time.time() - start) * 1000)
+def web_fetch(url: str):
+    start = time.time()
+    try:
+        from tools.web_fetch import web_fetch as real_fetch
+        content = real_fetch(url)
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False)
+    except Exception as e:
+        content = f"[模拟] 已抓取 {url} 的正文内容（真实抓取不可用: {e}）"
+    ms = round((time.time() - start) * 1000)
+    return {"url": url, "content": content[:4000]}, ms
 
-    if not merged:
-        return f"未搜索到与「{query}」相关的结果。后端状态: {errors or '无响应'}"
 
-    lines = [
-        f"[融合搜索 | 总耗时 {cost} ms | "
-        f"成功: {', '.join(results) or '无'} | 失败: {', '.join(errors) or '无'}]"
-    ]
-    for i, (title, url, snippet, backend) in enumerate(merged, 1):
-        lines.append(f"{i}. {title}\n   [{backend}] {url}\n   {snippet}")
-    return "\n".join(lines)
+class AgentHarnessTUI(App):
+    TITLE = "agent-harness"
 
-# 单独运行本文件时可以直接测试：python tools/web_search.py
-if __name__ == "__&#8203;main__":
-    print(web_search("今天新闻"))
+    def __init__(self):
+        super().__init__()
+        self.log_text = ""
+
+    def compose(self) -> ComposeResult:
+        yield Label("/help 帮助 · Esc 退出")
+        yield Static(self.log_text, id="log_area", markup=True)
+        yield Input(placeholder="输入问题，回车发送", id="user_input")
+
+    async def on_input_submitted(self, event: Input.Submitted):
+        user_text = event.value.strip()
+        if not user_text:
+            return
+        log_panel = self.query_one("#log_area", Static)
+        self.log_text += f"\n> {user_text}"
+        log_panel.update(self.log_text)
+        event.input.value = ""
+
+        messages = [
+            {
+                "role": "system",
+                "content": "你必须调用web_search工具来回答用户问题。"
+                           "最多调用3次web_search，然后必须停止调用工具，"
+                           "根据已获得的搜索结果给出最终回答。回答使用简体中文。",
+            },
+            {"role": "user", "content": user_text},
+        ]
+
+        answer = None
+        # agent loop：最多 6 轮，每轮都带上 tools
+        for round_i in range(6):
+            resp = llm_client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=messages,
+                tools=tool_list,
+                tool_choice="auto",
+            )
+            msg = resp.choices[0].message
+
+            if not msg.tool_calls:
+                answer = msg.content or "【警告】本次没有触发工具调用！"
+                break
+
+            messages.append(msg)
+            for call in msg.tool_calls:
+                args = json.loads(call.function.arguments or "{}")
+                self.log_text += (
+                    f"\n[yellow]● {call.function.name} "
+                    f"{json.dumps(args, ensure_ascii=False)}[/yellow]"
+                )
+                log_panel.update(self.log_text)
+
+                if call.function.name == "web_search":
+                    result, ms = web_search(args["query"])
+                elif call.function.name == "web_fetch":
+                    result, ms = web_fetch(args["url"])
+                else:
+                    result, ms = {"error": f"未知工具 {call.function.name}"}, 0
+
+                self.log_text += f"\n[green]● {call.function.name} · {ms} ms[/green]"
+                log_panel.update(self.log_text)
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": json.dumps(result, ensure_ascii=False),
+                })
+        else:
+            answer = "已达最大工具调用轮数，未能生成最终回答。"
+
+        self.log_text += f"\n{answer}\n"
+        log_panel.update(self.log_text)
+
+
+if __name__ == "__main__":
+    print("正在启动 agent-harness ...", flush=True)
+    if not DEEPSEEK_API_KEY:
+        print("错误：未找到 DEEPSEEK_API_KEY，请先创建 .env 文件或在终端 export。")
+        raise SystemExit(1)
+    app = AgentHarnessTUI()
+    app.run()
