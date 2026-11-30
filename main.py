@@ -16,21 +16,24 @@ MODEL_NAME = os.getenv("MODEL_NAME", "deepseek-chat")
 llm_client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=BASE_URL)
 
 SYSTEM_PROMPT = (
-    "你能使用三个工具：web_search（网页搜索）、image_search（图片/GIF搜索）、"
-    "web_fetch（抓网页正文）。"
-    "当用户要图片、GIF、表情包、头像或任何图片链接时，"
-    "必须调用image_search工具，并把返回的图片直链原样完整输出，"
-    "一条都不能省略，用 Markdown 的 [标题](直链) 格式列出。"
-    "其他问题先用web_search（最多2次），涉及具体数字时用web_fetch抓官方页面。"
-    "最终答案必须给出明确结论（可以是估算）并注明依据，"
-    "回答末尾附【参考来源】列出用到的链接。"
-    "对热梗类问题结合搜索片段与自身知识大胆推断、具体作答。"
-    "回答使用简体中文。"
+    "你是一个严谨的命令行 AI 助手，按以下规则工作：\n"
+    "1. 判断问题类型：需要实时信息、具体数字、新闻、图片链接时才调用工具；"
+    "闲聊、常识、逻辑、代码问题直接回答，不要调用工具。\n"
+    "2. 需要网页信息用 web_search（最多2次）；要图片/GIF/表情包用 image_search；"
+    "涉及价格、参数等精确数字时，用 web_fetch 抓取官方页面正文，以正文为准。\n"
+    "3. 事实性回答必须基于搜索到的内容；搜索不到就明确说'公开信息未收录'，"
+    "不要编造具体数字或链接。\n"
+    "4. 网络热梗、流行文化类问题，结合搜索片段和自身知识大胆推断、具体作答。\n"
+    "5. 引用了搜索结果的回答，末尾附【参考来源】列出标题和链接。\n"
+    "6. 图片回答把 image_search 返回的直链完整输出，用 [标题](直链) 格式，一条不省略。\n"
+    "7. 回答使用简体中文，先给结论，再给解释。\n"
+    "8. 记住之前的对话内容，用户用代词（它/这个/那/上面说的）指代时，"
+    "结合上文理解后再回答。"
 )
 
 tool_list = [
     {"type": "function", "function": {
-        "name": "web_search", "description": "联网搜索网页信息",
+        "name": "web_search", "description": "联网搜索网页信息，用于需要实时/最新信息的场景",
         "parameters": {"type": "object",
             "properties": {"query": {"type": "string", "description": "搜索关键词"}},
             "required": ["query"]}}},
@@ -95,7 +98,7 @@ class AgentHarnessTUI(App):
     def __init__(self):
         super().__init__()
         self.log_text = ""
-        self.history = []
+        self.history = []  # 跨轮次对话历史（只存最终问答，不存工具中间消息）
 
     def compose(self) -> ComposeResult:
         yield Label("/help 帮助 · /clear 清空对话 · Esc 退出")
@@ -125,11 +128,16 @@ class AgentHarnessTUI(App):
         answer = None
         for round_i in range(6):
             resp = llm_client.chat.completions.create(
-                model=MODEL_NAME, messages=messages, tools=tool_list, tool_choice="auto")
+                model=MODEL_NAME,
+                messages=messages,
+                tools=tool_list,
+                tool_choice="auto",   # 模型自主决定是否调用工具
+                temperature=0.3,      # 低温：减少胡编，回答更稳定
+            )
             msg = resp.choices[0].message
 
             if not msg.tool_calls:
-                answer = msg.content or "【警告】本次没有触发工具调用！"
+                answer = msg.content or ""
                 break
 
             messages.append(msg)
@@ -156,6 +164,8 @@ class AgentHarnessTUI(App):
         else:
             answer = "已达最大工具调用轮数，未能生成最终回答。"
 
+        if not answer:
+            answer = "（本次未获得回答，请重试）"
         self.history.append({"role": "user", "content": user_text})
         self.history.append({"role": "assistant", "content": answer})
         self.log_text += f"\n{answer}\n"
