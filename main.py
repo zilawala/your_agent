@@ -7,7 +7,7 @@ from openai import OpenAI
 from textual.app import App, ComposeResult
 from textual.widgets import Input, Static, Label
 
-load_dotenv()  # 自动读取 .env 文件
+load_dotenv()
 
 # ===================== 密钥从环境变量读取 =====================
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
@@ -112,9 +112,12 @@ class AgentHarnessTUI(App):
         messages = [
             {
                 "role": "system",
-                "content": "你必须调用web_search工具来回答用户问题。"
-                           "最多调用3次web_search，然后必须停止调用工具，"
-                           "根据已获得的搜索结果给出最终回答。回答使用简体中文。",
+                # 敢编模式：热梗/流行文化问题搜完就直接答，不纠结"没权威资料"
+                "content": "你必须先调用web_search工具，最多2次，然后直接给出最终答案。"
+                           "对于网络用语、热梗、流行文化、二次创作类问题："
+                           "即使搜索结果没有直接答案，也要结合搜索片段和你自己的知识"
+                           "大胆推断、具体作答，不要反复说'没有找到权威资料'，"
+                           "也不要反问用户补充信息。回答使用简体中文。",
             },
             {"role": "user", "content": user_text},
         ]
@@ -172,3 +175,4 @@ if __name__ == "__main__":
         raise SystemExit(1)
     app = AgentHarnessTUI()
     app.run()
+

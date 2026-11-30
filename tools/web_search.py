@@ -1,4 +1,4 @@
-"""web_search 工具：多搜索后端并行融合，结果凑够即提前返回，卡死后端不影响耗时。"""
+"""web_search 工具：多搜索后端并行融合，结果凑够即提前返回，卡死后端不影响总耗时。"""
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -14,6 +14,7 @@ def _clean(text):
     return " ".join((text or "").split())
 
 def _search_ddgs(query, max_results):
+    """后端一：ddgs 库（原 duckduckgo_search），境外社区内容。"""
     from ddgs import DDGS
     items = []
     with DDGS(timeout=BACKEND_TIMEOUT) as ddgs:
@@ -22,6 +23,7 @@ def _search_ddgs(query, max_results):
     return items
 
 def _search_bing(query, max_results):
+    """后端二：解析 Bing 搜索结果页。"""
     resp = requests.get(
         "https://www.bing.com/search",
         params={"q": query, "count": max_results},
@@ -43,9 +45,35 @@ def _search_bing(query, max_results):
         ))
     return items
 
+def _search_baidu(query, max_results):
+    """后端三：百度搜索结果页（国内热梗/社区内容覆盖好）。"""
+    resp = requests.get(
+        "https://www.baidu.com/s",
+        params={"wd": query, "rn": max_results},
+        headers={**HEADERS, "Accept-Language": "zh-CN,zh;q=0.9"},
+        timeout=BACKEND_TIMEOUT,
+    )
+    resp.raise_for_status()
+    resp.encoding = resp.apparent_encoding or "utf-8"
+    soup = BeautifulSoup(resp.text, "html.parser")
+    items = []
+    for node in soup.select("div.result, div.c-container")[:max_results]:
+        link = node.select_one("h3 a")
+        if not link:
+            continue
+        snippet = node.select_one("div.c-abstract, span.content-right_8Zs40, div.c-span-last")
+        items.append((
+            _clean(link.get_text()),
+            link.get("href", ""),
+            _clean(snippet.get_text()) if snippet else "",
+        ))
+    return items
+
+# 后端注册表：新增后端只需写一个函数 + 在这里加一行
 BACKENDS = {
     "ddgs": _search_ddgs,
     "bing": _search_bing,
+    "baidu": _search_baidu,
 }
 
 def _merge(results_by_backend, max_results):
@@ -111,5 +139,3 @@ if __name__ == "__main__":
     print(web_search("今天新闻"))
     import os
     os._exit(0)
-
-
